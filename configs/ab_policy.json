@@ -6,6 +6,7 @@
   "min_ips_propensity": 0.05,
   "max_ips_weight": 20.0,
   "default_attribution_window_seconds": 86400,
+  "min_matured_ratio_for_trip": 0.5,
   "breaker_cooldown_seconds": 1800,
   "default_control_variant": "control",
   "rule_priority_order": {

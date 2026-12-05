@@ -51,6 +51,7 @@ class BreakerControllerService:
         fallback_variant: str | None = None,
         max_redemption_drop_relative: float | None = None,
         expected_version: int | None = None,
+        min_matured_ratio_for_trip: float | None = None,
     ) -> BreakerTransitionDecision:
         """Inspect SRM & CUPED/IPS signals; trip to OPEN and persist to SQLite WAL on breach."""
         current = self.get_snapshot(layer_id)
@@ -60,12 +61,21 @@ class BreakerControllerService:
             if max_redemption_drop_relative is None
             else float(max_redemption_drop_relative)
         )
+        mature_ratio = (
+            float(self._policy.get("min_matured_ratio_for_trip", 0.5))
+            if min_matured_ratio_for_trip is None
+            else float(min_matured_ratio_for_trip)
+        )
+        stored_rule = self._store.get_attribution_rule(layer_id)
+        if stored_rule is not None:
+            mature_ratio = float(stored_rule["min_matured_ratio_for_trip"])
         signal = BreakerEvaluationInput(
             layer_id=layer_id,
             fallback_variant=eff_fallback,
             srm_report=srm_report,
             cuped_report=cuped_report,
             max_redemption_drop_relative=drop_limit,
+            min_matured_ratio_for_trip=mature_ratio,
         )
         target_state, reason_code, reason_detail, srm_p, uplift_delta = decide_breaker_action(
             current, signal

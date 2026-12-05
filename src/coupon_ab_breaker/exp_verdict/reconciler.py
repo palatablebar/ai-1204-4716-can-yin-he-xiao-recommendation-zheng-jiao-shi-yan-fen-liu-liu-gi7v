@@ -7,13 +7,122 @@ import json
 from typing import Any, Iterable
 
 from coupon_ab_breaker.breaker_controller.contracts import BreakerSnapshot
+
 from coupon_ab_breaker.cuped_estimator.contracts import CupedEstimateReport
 from coupon_ab_breaker.exp_verdict.contracts import (
+    AttributionWindowAudit,
     ExperimentVerdict,
     ReconciliationAudit,
 )
 from coupon_ab_breaker.layer_topology.contracts import LayerDefinition
 from coupon_ab_breaker.srm_watchdog.contracts import SRMReport
+
+
+def audit_attribution_window(
+    *,
+    layer: LayerDefinition,
+    experiment_id: str,
+    srm_report: SRMReport,
+    cuped_report: CupedEstimateReport,
+    min_matured_ratio: float = 0.5,
+) -> AttributionWindowAudit:
+    """Verify that SRM and CUPED/IPS saw the same windowed sample and no dirty rows.
+
+    The two modules compute the window independently from the same store; if their
+    maturity counters disagree, one of them silently consumed un-isolated rows.
+    """
+    findings: list[str] = []
+    window_seconds = max(
+        int(srm_report.attribution_window_seconds),
+        int(cuped_report.attribution_window_seconds),
+    )
+    window_version = max(
+        int(srm_report.attribution_window_version),
+        int(cuped_report.attribution_window_version),
+    )
+    as_of_ts = srm_report.as_of_ts if srm_report.as_of_ts is not None else cuped_report.as_of_ts
+
+    # SRM counts every valid exposure (immature included); CUPED counts matured outcomes.
+    exposed = int(srm_report.total_exposures)
+    matured = int(srm_report.matured_exposures) if srm_report.attribution_window_seconds else int(
+        cuped_report.matured_outcome_count
+    )
+    immature = int(srm_report.immature_exposures) if srm_report.attribution_window_seconds else int(
+        cuped_report.immature_exposure_count
+    )
+    isolated = int(srm_report.isolated_events) if srm_report.attribution_window_seconds else int(
+        cuped_report.isolated_event_count
+    )
+    isolation_counts = dict(
+        srm_report.isolation_counts
+        if srm_report.attribution_window_seconds
+        else cuped_report.isolation_counts
+    )
+
+    matured_ratio = round(matured / exposed, 8) if exposed > 0 else 0.0
+    late = isolation_counts.get("LATE_REDEMPTION_AFTER_SNAPSHOT", 0)
+    carryover = late
+    contamination = any(
+        isolation_counts.get(reason, 0) > 0
+        for reason in ("REDEMPTION_BEFORE_EXPOSURE", "REDEMPTION_AFTER_WINDOW_CLOSE")
+    )
+
+    # Cross-module maturity consistency: CUPED outcomes must match matured SRM exposures.
+    if (
+        srm_report.attribution_window_seconds > 0
+        and cuped_report.attribution_window_seconds > 0
+        and int(cuped_report.matured_outcome_count) != matured
+    ):
+        findings.append(
+            "maturity counter mismatch between SRM and CUPED "
+            f"(srm_matured={matured}, cuped_matured={cuped_report.matured_outcome_count})"
+        )
+
+    if contamination:
+        findings.append(
+            "dirty accounting rows were quarantined: "
+            f"{isolation_counts}"
+        )
+    if exposed == 0:
+        findings.append("no experiment exposure rows present at the evaluation snapshot")
+    elif matured_ratio < min_matured_ratio:
+        findings.append(
+            f"windowed sample un-matured at snapshot "
+            f"(matured_ratio={matured_ratio:.4f} < {min_matured_ratio:.4f})"
+        )
+    if late > 0:
+        findings.append(
+            f"{late} late redemption backfill(s) isolated after evaluation snapshot {as_of_ts}"
+        )
+
+    split_ok = not contamination
+    # An empty layer or an entirely immature sample is a degraded-empty / hold condition
+    # handled by the verdict branches, not a window-audit failure. A *partially* matured
+    # sample (some outcomes but below the ratio) is an audit failure: the estimate would
+    # be computed on an unrepresentative early-converting subsample.
+    window_ok = split_ok and (
+        exposed == 0 or matured == 0 or matured_ratio >= min_matured_ratio
+    )
+    return AttributionWindowAudit(
+        layer_id=layer.layer_id,
+        experiment_id=experiment_id,
+        window_seconds=window_seconds,
+        window_version=window_version,
+        as_of_ts=as_of_ts,
+        total_events=exposed + isolated,
+        exposed_events=exposed,
+        matured_exposures=matured,
+        immature_exposures=immature,
+        isolated_events=isolated,
+        isolation_counts=isolation_counts,
+        matured_ratio=matured_ratio,
+        carryover_events=carryover,
+        late_redemption_events=late,
+        split_ok=split_ok,
+        contamination_detected=contamination,
+        window_ok=window_ok,
+        findings=tuple(findings),
+    )
 
 
 def reconcile_layer_state(
@@ -103,13 +212,25 @@ def synthesize_verdict(
     srm_report: SRMReport,
     cuped_report: CupedEstimateReport,
     reconciliation: ReconciliationAudit,
+    attribution_window: AttributionWindowAudit | None = None,
 ) -> ExperimentVerdict:
     """Combine SRM, CUPED/IPS, breaker state, and reconciliation into an auditable verdict."""
+    window_status = (
+        "AUDIT_WINDOW_OK" if attribution_window is not None and attribution_window.window_ok
+        else "AUDIT_WINDOW_FAILED" if attribution_window is not None
+        else "AUDIT_WINDOW_NOT_APPLIED"
+    )
     if not reconciliation.reconciliation_ok:
         decision = "AUDIT_RECONCILIATION_FAILED"
         summary = (
             f"Layer {layer.layer_id} failed cross-module reconciliation: "
             + "; ".join(reconciliation.findings[:3])
+        )
+    elif attribution_window is not None and not attribution_window.window_ok:
+        decision = "AUDIT_ATTRIBUTION_WINDOW_FAILED"
+        summary = (
+            f"Layer {layer.layer_id} failed attribution-window audit: "
+            + "; ".join(attribution_window.findings[:3])
         )
     elif breaker.state == "OPEN" or srm_report.srm_detected:
         decision = "CIRCUIT_TRIPPED_FALLBACK"
@@ -117,8 +238,14 @@ def synthesize_verdict(
             f"Traffic routed back to {breaker.fallback_variant} due to {breaker.reason_code} "
             f"(SRM={srm_report.status_code}, p={srm_report.p_value:.6g})"
         )
-    elif srm_report.status_code in {"EMPTY_TRAFFIC", "INSUFFICIENT_SAMPLE"} or (
-        cuped_report.cuped_status == "EMPTY_VARIANT_GROUP"
+    elif (
+        srm_report.status_code in {"EMPTY_TRAFFIC", "INSUFFICIENT_SAMPLE"}
+        or cuped_report.cuped_status in {"EMPTY_VARIANT_GROUP", "EMPTY_WINDOWED_SAMPLE"}
+        or (
+            attribution_window is not None
+            and attribution_window.immature_exposures > 0
+            and attribution_window.matured_exposures == 0
+        )
     ):
         decision = "DEGRADED_EMPTY_STATE"
         summary = (
@@ -140,7 +267,10 @@ def synthesize_verdict(
 
     verdict_seed = (
         f"{layer.layer_id}|{experiment_id}|{layer.version}|{layer.topology_hash}|"
-        f"{breaker.version}|{breaker.state}|{decision}"
+        f"{breaker.version}|{breaker.state}|{decision}|"
+        f"attr_v{attribution_window.window_version if attribution_window else 0}"
+        f"w{attribution_window.window_seconds if attribution_window else 0}"
+        f"s{attribution_window.as_of_ts if attribution_window else 0}"
     )
     verdict_id = "vrd_" + hashlib.sha256(verdict_seed.encode("utf-8")).hexdigest()[:16]
 
@@ -157,6 +287,9 @@ def synthesize_verdict(
         "cuped_uplift": cuped_report.cuped_uplift,
         "ips_uplift": cuped_report.ips_report.ips_uplift,
         "reconciliation_ok": reconciliation.reconciliation_ok,
+        "attribution_window_seconds": attribution_window.window_seconds if attribution_window else 0,
+        "attribution_window_version": attribution_window.window_version if attribution_window else 0,
+        "matured_exposures": attribution_window.matured_exposures if attribution_window else 0,
     }
     audit_checksum = hashlib.sha256(
         json.dumps(checksum_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -182,4 +315,11 @@ def synthesize_verdict(
         reconciliation=reconciliation,
         audit_checksum=audit_checksum,
         summary=summary,
+        attribution_window=attribution_window,
+        attribution_window_seconds=attribution_window.window_seconds if attribution_window else 0,
+        attribution_window_version=attribution_window.window_version if attribution_window else 0,
+        as_of_ts=attribution_window.as_of_ts if attribution_window else None,
+        matured_ratio=attribution_window.matured_ratio if attribution_window else 0.0,
+        isolated_events=attribution_window.isolated_events if attribution_window else 0,
+        window_status=window_status,
     )

@@ -72,6 +72,7 @@ class BreakerEvaluationInput:
     srm_report: SRMReport | None = None
     cuped_report: CupedEstimateReport | None = None
     max_redemption_drop_relative: float = 0.05
+    min_matured_ratio_for_trip: float = 0.5
 
 
 @dataclass(frozen=True)

@@ -18,6 +18,10 @@ from coupon_ab_breaker.core.exp_store import (
 )
 from coupon_ab_breaker.cuped_estimator import CupedEstimatorService
 from coupon_ab_breaker.exp_verdict import ExpVerdictService
+from coupon_ab_breaker.exp_verdict.window import (
+    evaluate_attribution_window,
+    update_attribution_rule,
+)
 from coupon_ab_breaker.layer_topology import LayerTopologyService
 from coupon_ab_breaker.mutex_arbiter import MutexArbiterService, TrafficContext
 from coupon_ab_breaker.ortho_hasher import OrthoHasherService
@@ -31,6 +35,8 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/rules", "summary": "Register targeting/mutex override rules"},
     {"method": "POST", "path": "/api/assign", "summary": "Assign dining traffic request to variant"},
     {"method": "POST", "path": "/api/events", "summary": "Ingest timestamped redemption/exposure logs"},
+    {"method": "GET", "path": "/api/attribution/<layer_id>", "summary": "Inspect attribution-window maturity and isolation ledger"},
+    {"method": "POST", "path": "/api/attribution/rule", "summary": "Update per-layer attribution window rule"},
     {"method": "POST", "path": "/api/evaluate", "summary": "Evaluate SRM chi-square and PIT CUPED/IPS"},
     {"method": "GET", "path": "/api/breaker/<layer_id>", "summary": "Inspect circuit breaker snapshot"},
     {"method": "POST", "path": "/api/breaker/transition", "summary": "Transition breaker state with lock"},
@@ -139,12 +145,42 @@ def dispatch_request(
             ingested = container.cuped.ingest_events(payload.get("events", []))
             return HTTPStatus.OK, {"ingested": ingested}
 
+        if verb == "GET" and path.startswith("/api/attribution/"):
+            layer_id = path.split("/api/attribution/", 1)[1]
+            as_of_raw = query.get("as_of_ts", [None])[0]
+            as_of_ts = int(as_of_raw) if as_of_raw is not None else None
+            return HTTPStatus.OK, evaluate_attribution_window(
+                container.store,
+                layer_id=layer_id,
+                experiment_id=query.get("experiment_id", [None])[0],
+                as_of_ts=as_of_ts,
+                policy=container.policy,
+            )
+
+        if verb == "POST" and path == "/api/attribution/rule":
+            payload = _parse_json_body(body_bytes)
+            rule = update_attribution_rule(
+                container.store,
+                layer_id=str(payload["layer_id"]),
+                window_seconds=int(payload["window_seconds"]),
+                closed_tolerance_seconds=int(payload.get("closed_tolerance_seconds", 0)),
+                min_matured_ratio_for_trip=payload.get("min_matured_ratio_for_trip"),
+                expected_version=payload.get("expected_version"),
+                policy=container.policy,
+            )
+            return HTTPStatus.OK, {"attribution_rule": rule}
+
         if verb == "POST" and path == "/api/evaluate":
             payload = _parse_json_body(body_bytes)
             layer_id = str(payload["layer_id"])
             exp_id = payload.get("experiment_id")
-            srm_report = container.srm.evaluate_layer_from_store(layer_id, exp_id)
-            cuped_report = container.cuped.evaluate_layer_from_store(layer_id, exp_id)
+            as_of_ts = payload.get("as_of_ts")
+            srm_report = container.srm.evaluate_layer_from_store(
+                layer_id, exp_id, as_of_ts=as_of_ts
+            )
+            cuped_report = container.cuped.evaluate_layer_from_store(
+                layer_id, exp_id, as_of_ts=as_of_ts
+            )
             return HTTPStatus.OK, {
                 "srm": srm_report.to_dict(),
                 "cuped": cuped_report.to_dict(),

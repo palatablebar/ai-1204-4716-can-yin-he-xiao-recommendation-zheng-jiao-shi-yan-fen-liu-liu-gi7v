@@ -9,6 +9,7 @@ from coupon_ab_breaker.core.exp_store import ExperimentStore, load_policy
 from coupon_ab_breaker.cuped_estimator.service import CupedEstimatorService
 from coupon_ab_breaker.exp_verdict.contracts import ExperimentVerdict
 from coupon_ab_breaker.exp_verdict.reconciler import (
+    audit_attribution_window,
     reconcile_layer_state,
     synthesize_verdict,
 )
@@ -51,6 +52,7 @@ class ExpVerdictService:
         probe_user_ids: list[str] | None = None,
         probe_ts: int | None = None,
         persist_verdict: bool = True,
+        as_of_ts: int | None = None,
     ) -> ExperimentVerdict:
         """Run SRM + PIT CUPED/IPS, enforce circuit breaker, probe post-trip routing, and reconcile."""
         layer = self._topology.get_layer(layer_id)
@@ -60,9 +62,19 @@ class ExpVerdictService:
             layer.allocations[0].experiment_id if layer.allocations else "unknown"
         )
 
-        srm_report = self._srm.evaluate_layer_from_store(layer_id=layer_id, experiment_id=target_exp)
+        srm_report = self._srm.evaluate_layer_from_store(
+            layer_id=layer_id, experiment_id=target_exp, as_of_ts=as_of_ts
+        )
         cuped_report = self._cuped.evaluate_layer_from_store(
-            layer_id=layer_id, experiment_id=target_exp
+            layer_id=layer_id, experiment_id=target_exp, as_of_ts=as_of_ts
+        )
+        mature_ratio = self._min_matured_ratio(layer_id)
+        window_audit = audit_attribution_window(
+            layer=layer,
+            experiment_id=target_exp,
+            srm_report=srm_report,
+            cuped_report=cuped_report,
+            min_matured_ratio=mature_ratio,
         )
 
         if auto_enforce_breaker:
@@ -70,6 +82,7 @@ class ExpVerdictService:
                 layer_id=layer_id,
                 srm_report=srm_report,
                 cuped_report=cuped_report,
+                min_matured_ratio_for_trip=mature_ratio,
             )
             breaker_snap = transition.snapshot
         else:
@@ -100,10 +113,14 @@ class ExpVerdictService:
             srm_report=srm_report,
             cuped_report=cuped_report,
             reconciliation=reconciliation,
+            attribution_window=window_audit,
         )
         if persist_verdict:
             self._store.save_verdict_ledger(verdict.to_dict())
         return verdict
+
+    def _min_matured_ratio(self, layer_id: str) -> float:
+        return self._cuped.window_rule(layer_id).min_matured_ratio_for_trip
 
     def list_verdicts(self, layer_id: str | None = None) -> list[dict[str, Any]]:
         return self._store.list_verdict_ledgers(layer_id=layer_id)

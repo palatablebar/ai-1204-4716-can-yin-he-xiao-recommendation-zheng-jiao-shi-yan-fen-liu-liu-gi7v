@@ -41,6 +41,52 @@ class ReconciliationAudit:
 
 
 @dataclass(frozen=True)
+class AttributionWindowAudit:
+    """Audit that estimates used only matured exposures and never dirty accounting rows."""
+
+    layer_id: str
+    experiment_id: str
+    window_seconds: int
+    window_version: int
+    as_of_ts: int | None
+    total_events: int
+    exposed_events: int
+    matured_exposures: int
+    immature_exposures: int
+    isolated_events: int
+    isolation_counts: dict[str, int]
+    matured_ratio: float
+    carryover_events: int
+    late_redemption_events: int
+    split_ok: bool
+    contamination_detected: bool
+    window_ok: bool
+    findings: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layer_id": self.layer_id,
+            "experiment_id": self.experiment_id,
+            "window_seconds": self.window_seconds,
+            "window_version": self.window_version,
+            "as_of_ts": self.as_of_ts,
+            "total_events": self.total_events,
+            "exposed_events": self.exposed_events,
+            "matured_exposures": self.matured_exposures,
+            "immature_exposures": self.immature_exposures,
+            "isolated_events": self.isolated_events,
+            "isolation_counts": dict(self.isolation_counts),
+            "matured_ratio": self.matured_ratio,
+            "carryover_events": self.carryover_events,
+            "late_redemption_events": self.late_redemption_events,
+            "split_ok": self.split_ok,
+            "contamination_detected": self.contamination_detected,
+            "window_ok": self.window_ok,
+            "findings": list(self.findings),
+        }
+
+
+@dataclass(frozen=True)
 class ExperimentVerdict:
     """Final auditable release or circuit-breaker fallback verdict record."""
 
@@ -63,6 +109,13 @@ class ExperimentVerdict:
     reconciliation: ReconciliationAudit
     audit_checksum: str
     summary: str
+    attribution_window: AttributionWindowAudit | None = None
+    attribution_window_seconds: int = 0
+    attribution_window_version: int = 0
+    as_of_ts: int | None = None
+    matured_ratio: float = 0.0
+    isolated_events: int = 0
+    window_status: str = "UNKNOWN"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,4 +138,13 @@ class ExperimentVerdict:
             "reconciliation": self.reconciliation.to_dict(),
             "audit_checksum": self.audit_checksum,
             "summary": self.summary,
+            "attribution_window": (
+                self.attribution_window.to_dict() if self.attribution_window is not None else None
+            ),
+            "attribution_window_seconds": self.attribution_window_seconds,
+            "attribution_window_version": self.attribution_window_version,
+            "as_of_ts": self.as_of_ts,
+            "matured_ratio": self.matured_ratio,
+            "isolated_events": self.isolated_events,
+            "window_status": self.window_status,
         }

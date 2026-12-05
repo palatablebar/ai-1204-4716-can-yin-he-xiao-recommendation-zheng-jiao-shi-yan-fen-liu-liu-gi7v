@@ -13,6 +13,10 @@ from coupon_ab_breaker.breaker_controller import BreakerControllerService
 from coupon_ab_breaker.core.exp_store import ExperimentStore, load_policy
 from coupon_ab_breaker.cuped_estimator import CupedEstimatorService
 from coupon_ab_breaker.exp_verdict import ExpVerdictService
+from coupon_ab_breaker.exp_verdict.window import (
+    evaluate_attribution_window,
+    update_attribution_rule,
+)
 from coupon_ab_breaker.layer_topology import LayerTopologyService
 from coupon_ab_breaker.mutex_arbiter import MutexArbiterService, TrafficContext
 from coupon_ab_breaker.ortho_hasher import OrthoHasherService
@@ -94,6 +98,17 @@ def run_demo(db_path: str = ":memory:") -> dict[str, Any]:
             "mode": "demo",
             "topology_audit": topology.audit_topology(),
             "orthogonality_audit": ortho_audit.to_dict(),
+            "attribution_windows": {
+                "baseline_rank": evaluate_attribution_window(
+                    store, layer_id="layer_rank_coupon", policy=policy
+                ),
+                "srm_breaker_trip": evaluate_attribution_window(
+                    store, layer_id="layer_flash_subsidy", policy=policy
+                ),
+                "ips_position_bias": evaluate_attribution_window(
+                    store, layer_id="layer_feed_slot_bias", policy=policy
+                ),
+            },
             "verdicts": {
                 "baseline_rank": base_verdict.to_dict(),
                 "srm_breaker_trip": srm_verdict.to_dict(),
@@ -147,6 +162,14 @@ def run_degraded(db_path: str = ":memory:") -> dict[str, Any]:
             "mode": "degraded",
             "conflict_arbitration": conflict_receipt.to_dict(),
             "boundary_attribution": boundary_attr.to_dict(),
+            "attribution_windows": {
+                "coldstart_zero_conversion": evaluate_attribution_window(
+                    store, layer_id="layer_coldstart_zero", policy=policy
+                ),
+                "empty_traffic_shard": evaluate_attribution_window(
+                    store, layer_id="layer_empty_traffic", policy=policy
+                ),
+            },
             "verdicts": {
                 "coldstart_zero_conversion": cold_verdict.to_dict(),
                 "empty_traffic_shard": empty_verdict.to_dict(),
@@ -195,6 +218,23 @@ def build_parser() -> argparse.ArgumentParser:
     verdict_p.add_argument("--layer", required=True, help="Target layer_id")
     verdict_p.add_argument("--seed-scenario", default="", help="Optional scenario JSON to preload")
     verdict_p.add_argument("--no-enforce", action="store_true")
+    verdict_p.add_argument("--as-of-ts", type=int, default=None, help="Evaluation snapshot timestamp")
+
+    attr_p = sub.add_parser(
+        "attribution", help="Inspect attribution-window maturity and isolation ledger"
+    )
+    attr_p.add_argument("--layer", required=True, help="Target layer_id")
+    attr_p.add_argument("--seed-scenario", default="", help="Optional scenario JSON to preload")
+    attr_p.add_argument("--as-of-ts", type=int, default=None, help="Evaluation snapshot timestamp")
+
+    rule_p = sub.add_parser(
+        "update-attribution-rule", help="Persist an upstream attribution window rule change"
+    )
+    rule_p.add_argument("--layer", required=True, help="Target layer_id")
+    rule_p.add_argument("--window-seconds", type=int, required=True)
+    rule_p.add_argument("--closed-tolerance-seconds", type=int, default=0)
+    rule_p.add_argument("--min-matured-ratio", type=float, default=None)
+    rule_p.add_argument("--expected-version", type=int, default=None)
 
     return parser
 
@@ -259,8 +299,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             verdict = verdict_svc.evaluate_and_issue_verdict(
                 layer_id=args.layer,
                 auto_enforce_breaker=not args.no_enforce,
+                as_of_ts=args.as_of_ts,
             )
             print(json.dumps(verdict.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "attribution":
+            print(
+                json.dumps(
+                    evaluate_attribution_window(
+                        store,
+                        layer_id=args.layer,
+                        as_of_ts=args.as_of_ts,
+                        policy=policy,
+                    ),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "update-attribution-rule":
+            rule = update_attribution_rule(
+                store,
+                layer_id=args.layer,
+                window_seconds=args.window_seconds,
+                closed_tolerance_seconds=args.closed_tolerance_seconds,
+                min_matured_ratio_for_trip=args.min_matured_ratio,
+                expected_version=args.expected_version,
+                policy=policy,
+            )
+            print(json.dumps({"attribution_rule": rule}, ensure_ascii=False, indent=2))
             return 0
 
         return 1

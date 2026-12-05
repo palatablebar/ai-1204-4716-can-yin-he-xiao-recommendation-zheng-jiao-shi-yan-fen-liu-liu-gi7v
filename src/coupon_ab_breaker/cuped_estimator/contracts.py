@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -123,6 +123,21 @@ class CupedEstimateReport:
     pit_exp_event_count: int
     cuped_status: str
     ips_report: IPSDebiasedReport
+    attribution_window_seconds: int = 0
+    attribution_window_version: int = 0
+    as_of_ts: int | None = None
+    matured_outcome_count: int = 0
+    immature_exposure_count: int = 0
+    isolated_event_count: int = 0
+    isolation_counts: dict[str, int] = field(default_factory=dict)
+    window_status: str = "FULLY_MATURED_SNAPSHOT"
+
+    @property
+    def matured_ratio(self) -> float:
+        exposures = self.pit_exp_event_count
+        if exposures <= 0:
+            return 0.0
+        return round(self.matured_outcome_count / exposures, 8)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -150,4 +165,13 @@ class CupedEstimateReport:
             "pit_exp_event_count": self.pit_exp_event_count,
             "cuped_status": self.cuped_status,
             "ips_report": self.ips_report.to_dict(),
+            "attribution_window_seconds": self.attribution_window_seconds,
+            "attribution_window_version": self.attribution_window_version,
+            "as_of_ts": self.as_of_ts,
+            "matured_outcome_count": self.matured_outcome_count,
+            "immature_exposure_count": self.immature_exposure_count,
+            "matured_ratio": self.matured_ratio,
+            "isolated_event_count": self.isolated_event_count,
+            "isolation_counts": dict(self.isolation_counts),
+            "window_status": self.window_status,
         }

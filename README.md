@@ -2,7 +2,7 @@
 
 # 餐饮核销推荐正交实验分流与流量互斥熔断引擎 (`coupon_ab_breaker`)
 
-面向餐饮优惠券推荐场景的纯 Python 3.11 标准库正交实验分流与自动熔断引擎。核心业务链路将餐饮推荐实验流量请求路由至 10,000 桶正交分层拓扑，结合显式优先级人群定向与半开时间窗归因、实时样本比例失配（SRM）卡方探测、严格 Point-in-Time 的 Welford CUPED 方差缩减与 SNIPS 首屏位置去偏收益评估，在检测到 SRM 失配或核销退化时通过 SQLite WAL 状态写回立即触发熔断并将后续流量切回对照组，最终输出可复核的对账裁决单。
+面向餐饮优惠券推荐场景的纯 Python 3.11 标准库正交实验分流与自动熔断引擎。核心业务链路将餐饮推荐实验流量请求路由至 10,000 桶正交分层拓扑，结合显式优先级人群定向与半开时间窗归因、按评估快照的归因窗口成熟度切分（未成熟窗口提前止损闸门、实验前曝光与迟到/超窗/早于曝光的错乱回传隔离）、实时样本比例失配（SRM）卡方探测、严格 Point-in-Time 的 Welford CUPED 方差缩减与 SNIPS 首屏位置去偏收益评估，在检测到 SRM 失配或窗口成熟后的核销退化时通过 SQLite WAL 状态写回立即触发熔断并将后续流量切回对照组，最终输出可复核的对账裁决单。上游归因规则更新落库后 SRM/CUPED/熔断器即时改判。
 
 ## 技术与架构特点
 
@@ -11,10 +11,10 @@
   1. `layer_topology`：正交层配置、最大余额法 10,000 桶精确守恒切分与乐观锁版本控制。
   2. `ortho_hasher`：独立层盐值 SHA-256 确定性分桶路由、版本指纹缓存自动失效与跨层正交卡方独立性检验。
   3. `mutex_arbiter`：黑名单/白名单/灰名单/互斥域规则顺序无关优先级裁决与 `[start, end)` 半开归因窗口。
-  4. `srm_watchdog`：Pearson 卡方拟合优度与纯标准库正则化不完全伽马 p 值计算、零转化/空曝光安全除零保护。
-  5. `cuped_estimator`：严格 `event_ts < experiment_start_ts` 的 Point-in-Time 协变量切片、Welford 单趟方差/协方差计算与 SNIPS 首屏展位倾向去偏。
-  6. `breaker_controller`：`CLOSED / OPEN / HALF_OPEN` 熔断状态机、乐观锁防陈旧覆盖与 SQLite WAL 即时状态写回。
-  7. `exp_verdict`：跨模块状态传播核验、分桶与回执对账及带 SHA-256 校验码的可复核裁决单。
+  4. `srm_watchdog`：Pearson 卡方拟合优度与纯标准库正则化不完全伽马 p 值计算、零转化/空曝光安全除零保护、窗口化分流样本与成熟度/隔离计数输出。
+  5. `cuped_estimator`：严格 `event_ts < experiment_start_ts` 的 Point-in-Time 协变量切片、Welford 单趟方差/协方差计算、SNIPS 首屏展位倾向去偏，以及仅取窗口成熟样本的实验期结果。
+  6. `breaker_controller`：`CLOSED / OPEN / HALF_OPEN` 熔断状态机、未成熟归因窗口的提前止损闸门、乐观锁防陈旧覆盖与 SQLite WAL 即时状态写回。
+  7. `exp_verdict`：跨模块状态传播核验、归因窗口成熟度/隔离审计、分桶与回执对账及带 SHA-256 校验码的可复核裁决单。
 
 ## 快速运行
 
@@ -46,6 +46,7 @@ PYTHONPATH=src python3 -m coupon_ab_breaker.server --host 0.0.0.0 --port 8000
 docker compose up --build -d
 curl -s http://127.0.0.1:18216/healthz
 curl -s http://127.0.0.1:18216/routes
+curl -s http://127.0.0.1:18216/api/attribution/layer_rank_coupon
 ```
 
 ## 文档索引

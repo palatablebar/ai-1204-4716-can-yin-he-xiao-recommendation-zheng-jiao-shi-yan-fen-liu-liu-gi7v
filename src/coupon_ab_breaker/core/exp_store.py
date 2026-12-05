@@ -19,6 +19,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "min_ips_propensity": 0.05,
     "max_ips_weight": 20.0,
     "default_attribution_window_seconds": 86400,
+    "min_matured_ratio_for_trip": 0.5,
     "breaker_cooldown_seconds": 1800,
     "default_control_variant": "control",
     "rule_priority_order": {
@@ -193,6 +194,15 @@ class ExperimentStore:
 
                 CREATE INDEX IF NOT EXISTS idx_receipts_layer
                     ON assignment_receipts(layer_id, experiment_id);
+
+                CREATE TABLE IF NOT EXISTS attribution_rules (
+                    layer_id TEXT PRIMARY KEY,
+                    window_seconds INTEGER NOT NULL,
+                    closed_tolerance_seconds INTEGER NOT NULL DEFAULT 0,
+                    min_matured_ratio_for_trip REAL NOT NULL DEFAULT 0.5,
+                    version INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS verdict_ledgers (
                     verdict_id TEXT PRIMARY KEY,
@@ -571,6 +581,84 @@ class ExperimentStore:
                 }
                 for r in rows
             ]
+
+    def save_attribution_rule(
+        self,
+        *,
+        layer_id: str,
+        window_seconds: int,
+        closed_tolerance_seconds: int = 0,
+        min_matured_ratio_for_trip: float = 0.5,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist per-layer attribution rule with optimistic-lock versioning (TRAP-26 style)."""
+        if int(window_seconds) <= 0:
+            raise ValueError(f"window_seconds must be positive, got {window_seconds}")
+        if int(closed_tolerance_seconds) < 0:
+            raise ValueError(
+                f"closed_tolerance_seconds must be non-negative, got {closed_tolerance_seconds}"
+            )
+        if not 0.0 <= float(min_matured_ratio_for_trip) <= 1.0:
+            raise ValueError(
+                f"min_matured_ratio_for_trip must be in [0, 1], "
+                f"got {min_matured_ratio_for_trip}"
+            )
+        now = utc_now_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT version FROM attribution_rules WHERE layer_id = ?", (layer_id,)
+            ).fetchone()
+            if existing is None:
+                if expected_version is not None and expected_version != 0:
+                    raise OptimisticLockError("attribution_rule", layer_id, expected_version, 0)
+                new_version = 1
+            else:
+                current_version = int(existing["version"])
+                if expected_version is not None and expected_version != current_version:
+                    raise OptimisticLockError(
+                        "attribution_rule", layer_id, expected_version, current_version
+                    )
+                new_version = current_version + 1
+            self._conn.execute(
+                """
+                INSERT INTO attribution_rules (
+                    layer_id, window_seconds, closed_tolerance_seconds,
+                    min_matured_ratio_for_trip, version, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(layer_id) DO UPDATE SET
+                    window_seconds = excluded.window_seconds,
+                    closed_tolerance_seconds = excluded.closed_tolerance_seconds,
+                    min_matured_ratio_for_trip = excluded.min_matured_ratio_for_trip,
+                    version = excluded.version,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    layer_id,
+                    int(window_seconds),
+                    int(closed_tolerance_seconds),
+                    float(min_matured_ratio_for_trip),
+                    new_version,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            return self.get_attribution_rule(layer_id)  # type: ignore[return-value]
+
+    def get_attribution_rule(self, layer_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM attribution_rules WHERE layer_id = ?", (layer_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "layer_id": row["layer_id"],
+                "window_seconds": int(row["window_seconds"]),
+                "closed_tolerance_seconds": int(row["closed_tolerance_seconds"]),
+                "min_matured_ratio_for_trip": float(row["min_matured_ratio_for_trip"]),
+                "version": int(row["version"]),
+                "updated_at": row["updated_at"],
+            }
 
     def record_assignment_receipt(self, receipt: dict[str, Any]) -> None:
         with self._lock:

@@ -303,6 +303,187 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(r3["variant_id"], "control")
             self.assertTrue(r3["forced_control_fallback"])
 
+    def test_http_attribution_endpoint_and_rule_cutover(self) -> None:
+        container = AppContainer(":memory:")
+        try:
+            start = 1735689600
+            dispatch_request(
+                container,
+                "POST",
+                "/api/layers",
+                json.dumps(
+                    {
+                        "layer_id": "layer_attr_api",
+                        "layer_name": "attr_api",
+                        "domain_id": "dining_home",
+                        "salt": "salt_attr_api",
+                        "experiment_start_ts": start,
+                        "variants": [
+                            {"experiment_id": "exp_aa", "variant_id": "control", "weight": 0.5, "is_control": True},
+                            {"experiment_id": "exp_aa", "variant_id": "treatment_aa", "weight": 0.5},
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+            events = []
+            for i in range(60):
+                variant = "control" if i % 2 == 0 else "treatment_aa"
+                events.append(
+                    {
+                        "event_id": f"aa_{i}",
+                        "layer_id": "layer_attr_api",
+                        "experiment_id": "exp_aa",
+                        "user_id": f"aa_u_{i}",
+                        "variant_id": variant,
+                        "impression_ts": start + 10,
+                        "event_ts": start + 500 + i,
+                        "redeemed": (i % 3 == 0),
+                        "gmv_cents": 1200.0 if (i % 3 == 0) else 0.0,
+                        "slot_position": 1,
+                        "propensity": 0.8,
+                    }
+                )
+            # One pre-experiment exposure (must be isolated from the new arm sample).
+            events.append(
+                {
+                    "event_id": "aa_pre",
+                    "layer_id": "layer_attr_api",
+                    "experiment_id": "exp_aa",
+                    "user_id": "aa_pre_u",
+                    "variant_id": "treatment_aa",
+                    "impression_ts": start - 1000,
+                    "event_ts": start + 5,
+                    "redeemed": True,
+                    "gmv_cents": 9999.0,
+                    "propensity": 0.8,
+                    "phase": "pre",
+                }
+            )
+            # One redemption 2h after impression (in 24h default window, over a 1h one).
+            events.append(
+                {
+                    "event_id": "aa_far",
+                    "layer_id": "layer_attr_api",
+                    "experiment_id": "exp_aa",
+                    "user_id": "aa_far_u",
+                    "variant_id": "treatment_aa",
+                    "impression_ts": start + 10,
+                    "event_ts": start + 7200,
+                    "redeemed": True,
+                    "gmv_cents": 1200.0,
+                    "propensity": 0.8,
+                }
+            )
+            st_ev, _ = dispatch_request(
+                container, "POST", "/api/events", json.dumps({"events": events}).encode("utf-8")
+            )
+            self.assertEqual(st_ev, 200)
+
+            st_attr, attr = dispatch_request(container, "GET", "/api/attribution/layer_attr_api")
+            self.assertEqual(st_attr, 200)
+            self.assertEqual(attr["rule"]["source"], "POLICY_DEFAULT")
+            self.assertEqual(
+                attr["attribution"]["isolation_counts"]["EXPOSURE_BEFORE_EXPERIMENT_START"], 1
+            )
+            self.assertEqual(attr["split_validity"]["exposure_count"], 61)
+            self.assertEqual(attr["split_validity"]["outcome_count"], 61)
+
+            st_rule, rule = dispatch_request(
+                container,
+                "POST",
+                "/api/attribution/rule",
+                json.dumps(
+                    {"layer_id": "layer_attr_api", "window_seconds": 3600, "expected_version": 0}
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_rule, 200)
+            self.assertEqual(rule["attribution_rule"]["version"], 1)
+
+            st_attr2, attr2 = dispatch_request(
+                container, "GET", "/api/attribution/layer_attr_api"
+            )
+            self.assertEqual(attr2["rule"]["source"], "STORED_RULE")
+            self.assertEqual(attr2["rule"]["window_seconds"], 3600)
+            self.assertEqual(
+                attr2["attribution"]["isolation_counts"]["REDEMPTION_AFTER_WINDOW_CLOSE"], 1
+            )
+            st_eval, evaluated = dispatch_request(
+                container,
+                "POST",
+                "/api/evaluate",
+                json.dumps({"layer_id": "layer_attr_api"}).encode("utf-8"),
+            )
+            self.assertEqual(st_eval, 200)
+            self.assertEqual(evaluated["srm"]["attribution_window_seconds"], 3600)
+            self.assertEqual(evaluated["cuped"]["attribution_window_seconds"], 3600)
+            self.assertEqual(evaluated["srm"]["isolated_events"], 2)
+
+            st_stale, err = dispatch_request(
+                container,
+                "POST",
+                "/api/attribution/rule",
+                json.dumps(
+                    {"layer_id": "layer_attr_api", "window_seconds": 100, "expected_version": 0}
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_stale, 409)
+            self.assertEqual(err["code"], "OPTIMISTIC_LOCK_CONFLICT")
+        finally:
+            container.close()
+
+    def test_cli_attribution_and_rule_update_roundtrip(self) -> None:
+        sample_path = Path(__file__).resolve().parents[1] / "sample_data" / "baseline_ortho_exp.json"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "attr_roundtrip.sqlite3")
+            out1 = io.StringIO()
+            with redirect_stdout(out1):
+                c1 = cli_main(
+                    [
+                        "--db", db_path, "attribution",
+                        "--layer", "layer_rank_coupon",
+                        "--seed-scenario", str(sample_path),
+                    ]
+                )
+            self.assertEqual(c1, 0)
+            r1 = json.loads(out1.getvalue())
+            self.assertEqual(r1["attribution"]["isolated_events"], 140)
+            self.assertEqual(r1["split_validity"]["status_code"], "WINDOWED_SPLIT_OK")
+
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                c2 = cli_main(
+                    [
+                        "--db", db_path, "update-attribution-rule",
+                        "--layer", "layer_rank_coupon",
+                        "--window-seconds", "3600",
+                        "--expected-version", "0",
+                    ]
+                )
+            self.assertEqual(c2, 0)
+            r2 = json.loads(out2.getvalue())
+            self.assertEqual(r2["attribution_rule"]["version"], 1)
+
+            out3 = io.StringIO()
+            with redirect_stdout(out3):
+                c3 = cli_main(
+                    [
+                        "--db", db_path, "attribution",
+                        "--layer", "layer_rank_coupon",
+                    ]
+                )
+            self.assertEqual(c3, 0)
+            r3 = json.loads(out3.getvalue())
+            self.assertEqual(r3["rule"]["window_seconds"], 3600)
+            self.assertEqual(
+                r3["attribution"]["isolation_counts"].get("REDEMPTION_AFTER_WINDOW_CLOSE", 0),
+                0,
+            )
+            self.assertGreater(
+                r3["attribution"]["isolation_counts"].get("REDEMPTION_BEFORE_EXPOSURE", 0)
+                + r3["attribution"]["isolation_counts"].get("EXPOSURE_BEFORE_EXPERIMENT_START", 0),
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

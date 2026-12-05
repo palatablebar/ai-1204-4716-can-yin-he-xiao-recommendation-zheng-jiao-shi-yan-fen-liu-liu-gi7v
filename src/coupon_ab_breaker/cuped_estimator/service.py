@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from coupon_ab_breaker.core.attribution import resolve_rule
 from coupon_ab_breaker.core.exp_store import ExperimentStore, load_policy
 from coupon_ab_breaker.cuped_estimator.contracts import (
     CupedEstimateReport,
@@ -14,6 +15,7 @@ from coupon_ab_breaker.cuped_estimator.estimator import (
     compute_cuped_report,
     estimate_ips_debiased_uplift,
     slice_pit_covariates_and_outcomes,
+    stratify_events_by_window,
 )
 from coupon_ab_breaker.layer_topology.contracts import LayerDefinition
 
@@ -32,6 +34,19 @@ class CupedEstimatorService:
     def ingest_events(self, raw_events: Iterable[dict[str, Any]]) -> int:
         return self._store.append_redemption_events(list(raw_events))
 
+    def window_rule(self, layer_id: str):
+        """Resolve the active attribution rule (persisted upstream rule wins)."""
+        return resolve_rule(
+            layer_id,
+            stored=self._store.get_attribution_rule(layer_id),
+            default_window_seconds=int(
+                self._policy.get("default_attribution_window_seconds", 86400)
+            ),
+            default_min_matured_ratio=float(
+                self._policy.get("min_matured_ratio_for_trip", 0.5)
+            ),
+        )
+
     def evaluate_events(
         self,
         *,
@@ -41,7 +56,11 @@ class CupedEstimatorService:
         events: Iterable[RedemptionEventRecord],
         control_variant: str = "control",
         treatment_variant: str = "treatment",
+        window_seconds: int | None = None,
+        as_of_ts: int | None = None,
     ) -> CupedEstimateReport:
+        rule = self.window_rule(layer_id)
+        eff_window = rule.window_seconds if window_seconds is None else int(window_seconds)
         min_p = float(self._policy.get("min_ips_propensity", 0.05))
         max_w = float(self._policy.get("max_ips_weight", 20.0))
         return compute_cuped_report(
@@ -53,6 +72,10 @@ class CupedEstimatorService:
             treatment_variant=treatment_variant,
             min_propensity=min_p,
             max_weight=max_w,
+            window_seconds=eff_window,
+            window_version=rule.version,
+            as_of_ts=as_of_ts,
+            closed_tolerance_seconds=rule.closed_tolerance_seconds,
         )
 
     def evaluate_layer_from_store(
@@ -61,6 +84,7 @@ class CupedEstimatorService:
         experiment_id: str | None = None,
         control_variant: str | None = None,
         treatment_variant: str | None = None,
+        as_of_ts: int | None = None,
     ) -> CupedEstimateReport:
         row = self._store.get_layer(layer_id)
         if row is None:
@@ -91,6 +115,7 @@ class CupedEstimatorService:
             events=records,
             control_variant=ctrl,
             treatment_variant=trt,
+            as_of_ts=as_of_ts,
         )
 
     def extract_pit_covariates(
@@ -114,11 +139,29 @@ class CupedEstimatorService:
         experiment_start_ts: int,
         control_variant: str = "control",
         treatment_variant: str = "treatment",
+        *,
+        layer_id: str = "",
+        window_seconds: int | None = None,
+        as_of_ts: int | None = None,
     ) -> IPSDebiasedReport:
+        """SNIPS estimate restricted to matured windowed exposures when a rule is known."""
+        records = list(events)
+        if window_seconds is None and layer_id:
+            eff_window = self.window_rule(layer_id).window_seconds
+        else:
+            eff_window = int(window_seconds) if window_seconds is not None else 0
+        if eff_window > 0:
+            stratification = stratify_events_by_window(
+                records,
+                experiment_start_ts=experiment_start_ts,
+                window_seconds=eff_window,
+                as_of_ts=as_of_ts,
+            )
+            records = list(stratification.pre_history) + list(stratification.outcome_events)
         min_p = float(self._policy.get("min_ips_propensity", 0.05))
         max_w = float(self._policy.get("max_ips_weight", 20.0))
         return estimate_ips_debiased_uplift(
-            events=events,
+            events=records,
             experiment_start_ts=experiment_start_ts,
             control_variant=control_variant,
             treatment_variant=treatment_variant,

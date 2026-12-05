@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -14,6 +14,7 @@ class ArmTrafficObservation:
     expected_ratio: float
     observed_exposures: int
     observed_redemptions: int = 0
+    isolated_events: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -21,6 +22,7 @@ class ArmTrafficObservation:
             "expected_ratio": self.expected_ratio,
             "observed_exposures": self.observed_exposures,
             "observed_redemptions": self.observed_redemptions,
+            "isolated_events": self.isolated_events,
         }
 
 
@@ -67,6 +69,19 @@ class SRMReport:
     srm_detected: bool
     status_code: str
     arm_details: tuple[BucketConversionHealth, ...]
+    attribution_window_seconds: int = 0
+    attribution_window_version: int = 0
+    as_of_ts: int | None = None
+    matured_exposures: int = 0
+    immature_exposures: int = 0
+    isolated_events: int = 0
+    isolation_counts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def matured_ratio(self) -> float:
+        if self.total_exposures <= 0:
+            return 0.0
+        return round(self.matured_exposures / self.total_exposures, 8)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,4 +96,12 @@ class SRMReport:
             "srm_detected": self.srm_detected,
             "status_code": self.status_code,
             "arm_details": [item.to_dict() for item in self.arm_details],
+            "attribution_window_seconds": self.attribution_window_seconds,
+            "attribution_window_version": self.attribution_window_version,
+            "as_of_ts": self.as_of_ts,
+            "matured_exposures": self.matured_exposures,
+            "immature_exposures": self.immature_exposures,
+            "matured_ratio": self.matured_ratio,
+            "isolated_events": self.isolated_events,
+            "isolation_counts": dict(self.isolation_counts),
         }

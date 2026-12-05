@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Iterable
 
+from coupon_ab_breaker.core.attribution import classify_exposure
 from coupon_ab_breaker.cuped_estimator.contracts import (
     CupedEstimateReport,
     IPSDebiasedReport,
@@ -13,6 +15,79 @@ from coupon_ab_breaker.cuped_estimator.contracts import (
 )
 
 VARIANCE_EPS = 1e-15
+
+
+@dataclass(frozen=True)
+class WindowStratification:
+    """Attribution-window split of a raw event stream for the estimator."""
+
+    pre_history: tuple[RedemptionEventRecord, ...]
+    outcome_events: tuple[RedemptionEventRecord, ...]
+    immature_count: int
+    isolated_count: int
+    isolation_counts: dict[str, int]
+    as_of_ts: int | None
+    window_status: str
+
+
+def stratify_events_by_window(
+    events: Iterable[RedemptionEventRecord],
+    *,
+    experiment_start_ts: int,
+    window_seconds: int,
+    as_of_ts: int | None,
+    closed_tolerance_seconds: int = 0,
+) -> WindowStratification:
+    """Keep pre-experiment history as covariates and only matured exposures as outcomes.
+
+    Experiment-period redemptions are counted only against experiment-period exposures:
+    rows whose impression precedes the experiment start, that redeem before their own
+    impression, that redeem past their window close, or that arrive after the snapshot
+    are quarantined and never reach Y or the SNIPS weights.
+    """
+    pre_history: list[RedemptionEventRecord] = []
+    outcome_events: list[RedemptionEventRecord] = []
+    isolation_counts: dict[str, int] = {}
+    immature = 0
+
+    for ev in events:
+        if ev.event_ts < experiment_start_ts:
+            pre_history.append(ev)
+            continue
+        classified = classify_exposure(
+            impression_ts=ev.impression_ts,
+            event_ts=ev.event_ts,
+            redeemed=ev.redeemed,
+            experiment_start_ts=experiment_start_ts,
+            window_seconds=window_seconds,
+            as_of_ts=as_of_ts,
+            closed_tolerance_seconds=closed_tolerance_seconds,
+        )
+        if classified.counts_as_outcome:
+            outcome_events.append(ev)
+        elif classified.category == "IMMATURE_PENDING":
+            immature += 1
+        elif classified.isolated:
+            reason = classified.isolation_reason
+            if reason:
+                isolation_counts[reason] = isolation_counts.get(reason, 0) + 1
+
+    if immature > 0:
+        window_status = "IMMATURE_WINDOWS_EXCLUDED"
+    elif isolation_counts:
+        window_status = "DIRTY_RECORDS_EXCLUDED"
+    else:
+        window_status = "FULLY_MATURED_SNAPSHOT"
+
+    return WindowStratification(
+        pre_history=tuple(pre_history),
+        outcome_events=tuple(outcome_events),
+        immature_count=immature,
+        isolated_count=sum(isolation_counts.values()),
+        isolation_counts=isolation_counts,
+        as_of_ts=as_of_ts,
+        window_status=window_status,
+    )
 
 
 class WelfordBivariateAccumulator:
@@ -207,11 +282,43 @@ def compute_cuped_report(
     treatment_variant: str = "treatment",
     min_propensity: float = 0.05,
     max_weight: float = 20.0,
+    window_seconds: int | None = None,
+    window_version: int = 0,
+    as_of_ts: int | None = None,
+    closed_tolerance_seconds: int = 0,
 ) -> CupedEstimateReport:
-    """Run full PIT CUPED (Welford) + SNIPS evaluation without NaN or future leakage."""
+    """Run full PIT CUPED (Welford) + SNIPS evaluation without NaN or future leakage.
+
+    When ``window_seconds`` is given, event-period rows are additionally filtered by their
+    own attribution window. Pre-experiment rows are kept only as covariates (their
+    event_ts < experiment_start_ts check is still authoritative, TRAP-42).
+    """
     event_list = list(events)
+    window_seconds = int(window_seconds) if window_seconds is not None else 0
+
+    if window_seconds > 0:
+        stratification = stratify_events_by_window(
+            event_list,
+            experiment_start_ts=experiment_start_ts,
+            window_seconds=window_seconds,
+            as_of_ts=as_of_ts,
+            closed_tolerance_seconds=closed_tolerance_seconds,
+        )
+        estimator_events = list(stratification.pre_history) + list(stratification.outcome_events)
+    else:
+        stratification = WindowStratification(
+            pre_history=(),
+            outcome_events=(),
+            immature_count=0,
+            isolated_count=0,
+            isolation_counts={},
+            as_of_ts=as_of_ts,
+            window_status="DISABLED",
+        )
+        estimator_events = event_list
+
     ips_report = estimate_ips_debiased_uplift(
-        events=event_list,
+        events=estimator_events,
         experiment_start_ts=experiment_start_ts,
         control_variant=control_variant,
         treatment_variant=treatment_variant,
@@ -219,7 +326,7 @@ def compute_cuped_report(
         max_weight=max_weight,
     )
     pre_cov, outcomes, pre_count, exp_count = slice_pit_covariates_and_outcomes(
-        events=event_list,
+        events=estimator_events,
         experiment_start_ts=experiment_start_ts,
         control_variant=control_variant,
         treatment_variant=treatment_variant,
@@ -263,6 +370,14 @@ def compute_cuped_report(
             pit_exp_event_count=exp_count,
             cuped_status="EMPTY_VARIANT_GROUP",
             ips_report=ips_report,
+            attribution_window_seconds=window_seconds,
+            attribution_window_version=int(window_version),
+            as_of_ts=as_of_ts,
+            matured_outcome_count=sum(1 for _, (_, _y) in outcomes.items()),
+            immature_exposure_count=stratification.immature_count,
+            isolated_event_count=stratification.isolated_count,
+            isolation_counts=dict(stratification.isolation_counts),
+            window_status=stratification.window_status,
         )
 
     stats = pooled.finalize()
@@ -329,4 +444,12 @@ def compute_cuped_report(
         pit_exp_event_count=exp_count,
         cuped_status=cuped_status,
         ips_report=ips_report,
+        attribution_window_seconds=window_seconds,
+        attribution_window_version=int(window_version),
+        as_of_ts=as_of_ts,
+        matured_outcome_count=sum(1 for _, (_, _y) in outcomes.items()),
+        immature_exposure_count=stratification.immature_count,
+        isolated_event_count=stratification.isolated_count,
+        isolation_counts=dict(stratification.isolation_counts),
+        window_status=stratification.window_status,
     )

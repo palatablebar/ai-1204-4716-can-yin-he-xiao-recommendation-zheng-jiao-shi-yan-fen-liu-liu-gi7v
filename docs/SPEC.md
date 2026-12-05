@@ -9,9 +9,10 @@
 | `layers` | `layer_id` | `salt`, `total_buckets`, `allocations_json`, `experiment_start_ts`, `version`, `topology_hash` | M1 乐观锁写入；M2/M3 读取 `topology_hash` 触发缓存失效；M4/M5 读取期望比例与启动时刻 |
 | `breaker_states` | `layer_id` | `state`, `fallback_variant`, `reason_code`, `srm_p_value`, `uplift_delta`, `version`, `tripped_at` | M6 乐观锁写回 `OPEN/HALF_OPEN/CLOSED`；M2/M3 实时感知 `version` 与 `OPEN` 状态并切回对照组 |
 | `targeting_rules` | `rule_id` | `layer_id`, `rule_type`, `priority`, `target_variant`, `match_field`, `match_values_json`, `window_start_ts`, `window_end_ts` | M3 按显式优先级和半开区间 `[window_start_ts, window_end_ts)` 裁决 |
-| `redemption_events` | `event_id` | `layer_id`, `experiment_id`, `user_id`, `variant_id`, `event_ts`, `impression_ts`, `redeemed`, `gmv_cents`, `slot_position`, `propensity` | M4 读取 `event_ts >= start_ts` 校验 SRM；M5 按 `event_ts < start_ts` 严切 PIT 协变量并计算 SNIPS |
+| `redemption_events` | `event_id` | `layer_id`, `experiment_id`, `user_id`, `variant_id`, `event_ts`, `impression_ts`, `redeemed`, `gmv_cents`, `slot_position`, `propensity` | M4 按窗口后的实验期曝光校验 SRM；M5 按 `event_ts < start_ts` 严切 PIT 协变量并仅在窗口成熟样本上计算 SNIPS |
+| `attribution_rules` | `layer_id` | `window_seconds`, `closed_tolerance_seconds`, `min_matured_ratio_for_trip`, `version`, `updated_at` | 上游归因规则更新落库；M4/M5/M6/M7 每次评估重新读取，版本变化即时改判 |
 | `assignment_receipts` | `receipt_id` | `request_id`, `user_id`, `layer_id`, `variant_id`, `bucket_id`, `topology_version`, `breaker_state`, `breaker_version`, `forced_control_fallback` | M3 落盘分流凭证；M7 对账检查是否存在熔断后未回切对照组的违规回执 |
-| `verdict_ledgers` | `verdict_id` | `layer_id`, `topology_version`, `breaker_version`, `decision`, `srm_status`, `cuped_uplift`, `ips_uplift`, `reconciliation_ok`, `payload_json` | M7 持久化可复核裁决单与 SHA-256 `audit_checksum` |
+| `verdict_ledgers` | `verdict_id` | `layer_id`, `topology_version`, `breaker_version`, `decision`, `srm_status`, `cuped_uplift`, `ips_uplift`, `reconciliation_ok`, `payload_json` | M7 持久化可复核裁决单与 SHA-256 `audit_checksum`；payload 内含 `attribution_window`（窗口版本、快照、成熟率、隔离计数、`window_status`） |
 
 ## 2. 关键算法公式约定
 
@@ -22,6 +23,13 @@
    - 协变量 $X_u = \sum_{e \in u,\, t_e < t_{\text{start}}} m_e$，实验结果 $Y_u = \sum_{e \in u,\, t_e \ge t_{\text{start}}} m_e$。
    - Welford 单趟计算 $\hat{\theta} = \text{Cov}(X, Y) / \text{Var}(X)$（当 $\text{Var}(X) \le 10^{-15}$ 时退化为 $0$），调整值 $Y_{\text{cuped},u} = Y_u - \hat{\theta}(X_u - \bar{X})$。
    - SNIPS 展位去偏核销率：$\hat{\mu}_{\text{IPS}}(v) = \sum_{e \in v} w_e y_e / \sum_{e \in v} w_e$，其中 $w_e = \min(w_{\max}, 1 / \max(p_{\min}, p_e))$。
+5. **归因窗口与成熟度（TRAP-60/61/62）**：
+   - 每条曝光只在其自身半开窗 `[impression_ts, impression_ts + window_seconds)` 内归因核销；`as_of_ts` 为评估快照，窗口在 `as_of_ts >= impression_ts + window_seconds + tolerance` 时视为成熟。
+   - **分流样本**（SRM/卡方与臂配额）只使用 `impression_ts >= experiment_start_ts` 且未超窗、未早于曝光的实验期曝光；未成熟窗口仍计入曝光（分流已发生）但标记 `IMMATURE_PENDING`，其“未核销”不得当作下降。
+   - **去偏排序估计样本**（SNIPS/CUPED 的 Y 与权重）只使用已成熟窗口的成功/未核销记录；`event_ts < experiment_start_ts` 的历史核销仅作为 PIT 协变量，绝不进入新臂 Y 或增量。
+   - **隔离报告**：早于曝光（`REDEMPTION_BEFORE_EXPOSURE`）、超窗（`REDEMPTION_AFTER_WINDOW_CLOSE`）、晚到回填（`LATE_REDEMPTION_AFTER_SNAPSHOT`）与实验前曝光（`EXPOSURE_BEFORE_EXPERIMENT_START`）均计入 `isolation_counts`，且不进入任何估计。
+   - **提前止损闸门**：窗口成熟率（`matured_exposures / exposure_count`）低于 `min_matured_ratio_for_trip` 时，SRM 已融合的核销退化只产出 `ATTRIBUTION_IMMATURE_HOLD`（保持 CLOSED）而非 `REDEMPTION_DEGRADATION_TRIP`；窗口成熟后再按真实退化熔断。
+   - **规则更新改判**：`attribution_rules` 版本变更后 SRM/CUPED/熔断器在同一调用内重新解析规则并同步改判，经 `/api/verdict` 或 `cli verdict` 的裁决入口验收。
 
 ## 3. HTTP API 路由清单
 
@@ -34,6 +42,8 @@
 | `POST` | `/api/rules` | 注册黑/白/灰名单与互斥域定向规则 | `400` 参数错误 |
 | `POST` | `/api/assign` | 对餐饮推荐流量请求执行分流裁决并记录回执 | `400` 未知层或参数缺失 |
 | `POST` | `/api/events` | 批量写入带时间戳与展位倾向的曝光核销日志 | `400` 参数错误 |
+| `GET` | `/api/attribution/<layer_id>` | 查询归因窗口成熟度、隔离计数与窗口化分流/增益；`?as_of_ts=` 指定快照 | — |
+| `POST` | `/api/attribution/rule` | 按 `expected_version` 更新层归因窗口规则 | `400` 参数错误 / `409` 乐观锁冲突 |
 | `POST` | `/api/evaluate` | 执行 SRM 卡方检验与 PIT CUPED/IPS 收益评估 | `400` 未知层 |
 | `GET` | `/api/breaker/<layer_id>` | 查询指定层的实时熔断状态快照 | — |
 | `POST` | `/api/breaker/transition` | 带乐观锁版本号执行人工熔断/半开探针/恢复 | `400` 非法状态跃迁 / `409` 乐观锁冲突 |
@@ -47,4 +57,6 @@
 - `python3 -m coupon_ab_breaker.cli assign --layer <id> --user <uid> [--db <path>] [--seed-scenario <json>]`
 - `python3 -m coupon_ab_breaker.cli evaluate --layer <id> [--db <path>]`
 - `python3 -m coupon_ab_breaker.cli trip-breaker --layer <id> --state OPEN --expected-version <v> [--db <path>]`
-- `python3 -m coupon_ab_breaker.cli verdict --layer <id> [--db <path>]`
+- `python3 -m coupon_ab_breaker.cli verdict --layer <id> [--db <path>] [--as-of-ts <ts>]`
+- `python3 -m coupon_ab_breaker.cli attribution --layer <id> [--db <path>] [--as-of-ts <ts>] [--seed-scenario <json>]`
+- `python3 -m coupon_ab_breaker.cli update-attribution-rule --layer <id> --window-seconds <s> [--expected-version <v>] [--db <path>]`

@@ -27,6 +27,23 @@ def validate_state_transition(current_state: str, target_state: str) -> None:
         )
 
 
+def _attribution_is_immature(
+    srm,
+    cuped,
+    min_matured_ratio: float,
+) -> bool:
+    """True when the windowed sample is too un-matured to trust a metric regression.
+
+    A report with ``attribution_window_seconds == 0`` carries no window metadata (e.g. a
+    caller-supplied arm observation); treat it as a fully-decided sample, not as immature.
+    """
+    if srm is not None and srm.attribution_window_seconds > 0 and srm.total_exposures > 0:
+        return srm.matured_ratio < min_matured_ratio
+    if cuped is not None and cuped.attribution_window_seconds > 0 and cuped.pit_exp_event_count > 0:
+        return cuped.matured_ratio < min_matured_ratio
+    return False
+
+
 def decide_breaker_action(
     current: BreakerSnapshot,
     signal: BreakerEvaluationInput,
@@ -52,8 +69,26 @@ def decide_breaker_action(
         return "OPEN", "SRM_BREACH_TRIP", detail, srm_p, uplift_delta
 
     drop_limit = abs(signal.max_redemption_drop_relative)
+    mature_ratio = signal.min_matured_ratio_for_trip
+    # An un-matured window cannot distinguish "no redemption yet" from "redemption dropped":
+    # until enough of the exposure sample has closed its attribution window, a metric
+    # regression is held rather than tripped.
+    immature = _attribution_is_immature(srm, cuped, mature_ratio)
     if cuped is not None and cuped.cuped_status != "EMPTY_VARIANT_GROUP":
         if cuped.relative_uplift is not None and cuped.relative_uplift < -drop_limit:
+            if immature:
+                detail = (
+                    f"attribution window un-matured at snapshot "
+                    f"(matured_ratio={cuped.matured_ratio:.4f} < {mature_ratio:.4f}); "
+                    f"CUPED regression held as IMMATURE_PENDING rather than tripped"
+                )
+                return (
+                    "CLOSED" if current.state != "OPEN" else "OPEN",
+                    "ATTRIBUTION_IMMATURE_HOLD",
+                    detail,
+                    srm_p,
+                    cuped.relative_uplift,
+                )
             detail = (
                 f"CUPED relative uplift regressed ({cuped.relative_uplift:.4f} < "
                 f"-{drop_limit:.4f}, p={cuped.p_value:.6f})"
@@ -64,6 +99,19 @@ def decide_breaker_action(
         if ips.status_code == "IPS_OK" and ips.control_ips_rate > 1e-9:
             ips_rel = ips.ips_uplift / ips.control_ips_rate
             if ips_rel < -drop_limit:
+                if immature:
+                    detail = (
+                        f"attribution window un-matured at snapshot "
+                        f"(matured_ratio={cuped.matured_ratio:.4f} < {mature_ratio:.4f}); "
+                        f"IPS regression held as IMMATURE_PENDING rather than tripped"
+                    )
+                    return (
+                        "CLOSED" if current.state != "OPEN" else "OPEN",
+                        "ATTRIBUTION_IMMATURE_HOLD",
+                        detail,
+                        srm_p,
+                        round(ips_rel, 8),
+                    )
                 detail = (
                     f"IPS position-debiased uplift regressed ({ips_rel:.4f} < -{drop_limit:.4f}, "
                     f"naive_uplift={ips.naive_uplift:.4f}, ips_uplift={ips.ips_uplift:.4f})"
